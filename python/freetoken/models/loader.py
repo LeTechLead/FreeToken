@@ -10,8 +10,11 @@ from typing import Iterable, Iterator
 import torch
 from freetoken.utils import div_ceil, download_hf_weight
 
-SPLIT_DIM_0 = (".q_proj", ".k_proj", ".v_proj", ".gate_proj", ".up_proj")
-SPLIT_DIM_1 = (".o_proj", ".down_proj")
+SPLIT_DIM_0 = (
+    ".q_proj", ".k_proj", ".v_proj", ".gate_proj", ".up_proj",
+    ".in_proj_qkv", ".in_proj_z", ".in_proj_b", ".in_proj_a", ".conv1d",
+)
+SPLIT_DIM_1 = (".o_proj", ".down_proj", ".out_proj")
 
 
 @dataclass(frozen=True)
@@ -38,6 +41,8 @@ def shard_tensor(
         return value.chunk(world_size, dim=0)[rank].clone()
     if any(key.count(sub) for sub in SPLIT_DIM_1):
         return value.chunk(world_size, dim=1)[rank].clone()
+    if key.endswith((".A_log", ".dt_bias")):
+        return value.chunk(world_size, dim=0)[rank].clone()
     if key.count("lm_head") or key.count("embed_tokens"):
         num_embeddings = value.shape[0]
         num_embeddings_per_partition = div_ceil(num_embeddings, world_size)

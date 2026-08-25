@@ -4,11 +4,12 @@ from typing import TYPE_CHECKING
 
 import torch
 from freetoken.core import get_global_ctx
+from freetoken.distributed import get_tp_info
 from freetoken.layers import BaseOP, GemmaRMSNorm
 from freetoken.layers.rotary import get_rope
-from freetoken.utils import nvtx_annotate
+from freetoken.utils import div_even, nvtx_annotate
 
-from .quant_linear import make_col_merged, make_replicated
+from .quant_linear import make_col_merged, make_row
 
 if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
@@ -23,26 +24,30 @@ class Qwen3_5Attention(BaseOP):
         attn = paged_attention(q, k, v)
         out = o_proj(attn * sigmoid(gate))
 
-    TP note: uses replicated linears (tp=1 correctness milestone); swap to
-    column/row-parallel for tensor parallelism later.
+    TP note: QKV is column-parallel (heads sharded); o_proj is row-parallel + allreduce.
     """
 
     def __init__(self, config: ModelConfig, layer_id: int):
         head_dim = config.head_dim
         self.layer_id = layer_id
-        self.num_q = config.num_qo_heads
-        self.num_kv = config.num_kv_heads
+        tp_size = get_tp_info().size
+        self.num_q = div_even(config.num_qo_heads, tp_size)
+        self.num_kv = div_even(config.num_kv_heads, tp_size, allow_replicate=True)
         self.head_dim = head_dim
         self.qo_attn_dim = self.num_q * head_dim
         self.kv_attn_dim = self.num_kv * head_dim
 
         # Fused q/k/v projection (one GEMM instead of three); q half is 2x for the
-        # output gate. Split sizes: [num_q*head_dim*2, num_kv*head_dim, num_kv*head_dim].
+        # output gate. Factories take *full* split sizes and shard internally.
+        full_q = config.num_qo_heads * head_dim * 2
+        full_kv = config.num_kv_heads * head_dim
         self._qkv_split = [self.num_q * head_dim * 2, self.kv_attn_dim, self.kv_attn_dim]
         # Block-fp8 (Fp8BlockColMerged) when the checkpoint is quantized, else bf16
         # LinearColParallelMerged. q/k/v out dims are all /128, so the merged fp8 weight +
         # weight_scale_inv concatenate cleanly along the output dim.
-        self.qkv_proj = make_col_merged(config, config.hidden_size, self._qkv_split, has_bias=False)
+        self.qkv_proj = make_col_merged(
+            config, config.hidden_size, [full_q, full_kv, full_kv], has_bias=False
+        )
         # Qwen3.5 uses Gemma-style (1+weight) RMSNorm; the weight loader bakes the +1
         # into the stored weight (GemmaRMSNorm scales by the raw weight).
         self.q_norm = GemmaRMSNorm(head_dim, eps=config.rms_norm_eps)
@@ -58,7 +63,7 @@ class Qwen3_5Attention(BaseOP):
                 else None
             ),
         )
-        self.o_proj = make_replicated(config, self.qo_attn_dim, config.hidden_size, has_bias=False)
+        self.o_proj = make_row(config, config.num_qo_heads * head_dim, config.hidden_size, has_bias=False)
 
     def _project(self, x: torch.Tensor):
         """Returns (q, k, v, gate): q [N, num_q, head_dim] post qk-norm+rope,

@@ -51,6 +51,58 @@ def make_replicated_quant(expert_quant: str, attn_quant: str, in_f: int, out_f: 
     return LinearReplicated(in_f, out_f, has_bias=has_bias)
 
 
+def make_row_quant(expert_quant: str, attn_quant: str, in_f: int, out_f: int,
+                   has_bias: bool = False):
+    """Row-parallel linear: block-fp8 / per-tensor-fp8 / nvfp4 / bf16. All-reduces at TP>1."""
+    if expert_quant == "fp8_block":
+        from freetoken.kernel.triton.fp8_block_linear import Fp8BlockLinear
+
+        return Fp8BlockLinear(in_f, out_f, has_bias, row_parallel=True)
+    if attn_quant == "fp8_pertensor":
+        from freetoken.kernel.triton.fp8_pertensor_linear import Fp8PerTensorLinear
+        from freetoken.distributed import DistributedCommunicator, get_tp_info
+        from freetoken.utils import div_even
+
+        tp = get_tp_info()
+        layer = Fp8PerTensorLinear(div_even(in_f, tp.size), out_f, has_bias)
+        if tp.size > 1:
+            comm = DistributedCommunicator()
+            inner = layer.forward
+
+            def _forward(x):
+                return comm.all_reduce(inner(x))
+
+            layer.forward = _forward  # type: ignore[method-assign]
+        return layer
+    if attn_quant == "nvfp4":
+        from freetoken.kernel.triton.nvfp4_linear import Nvfp4DenseLinear
+        from freetoken.distributed import DistributedCommunicator, get_tp_info
+        from freetoken.utils import div_even
+
+        tp = get_tp_info()
+        layer = Nvfp4DenseLinear(div_even(in_f, tp.size), out_f, has_bias)
+        if tp.size > 1:
+            comm = DistributedCommunicator()
+            inner = layer.forward
+
+            def _forward(x):
+                return comm.all_reduce(inner(x))
+
+            layer.forward = _forward  # type: ignore[method-assign]
+        return layer
+    from freetoken.layers import LinearRowParallel
+
+    return LinearRowParallel(in_f, out_f, has_bias=has_bias)
+
+
+def make_row(config, in_f: int, out_f: int, has_bias: bool = False):
+    """Config-driven row-parallel linear (o_proj / GDN out_proj / shared down)."""
+    return make_row_quant(
+        getattr(config, "expert_quant", "none"), getattr(config, "attn_quant", "none"),
+        in_f, out_f, has_bias,
+    )
+
+
 def make_replicated(config, in_f: int, out_f: int, has_bias: bool = False):
     """Config-driven replicated linear: ``Fp8BlockLinear`` under block-fp8, ``Fp8PerTensorLinear``
     under per-tensor-fp8 attention, ``Nvfp4DenseLinear`` under nvfp4, else ``LinearReplicated``."""
@@ -75,4 +127,6 @@ __all__ = [
     "make_replicated_quant",
     "make_replicated",
     "make_col_merged",
+    "make_row_quant",
+    "make_row",
 ]

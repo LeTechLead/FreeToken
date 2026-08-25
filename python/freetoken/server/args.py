@@ -74,7 +74,7 @@ class ServerArgs(SchedulerConfig):
 
     @property
     def distributed_addr(self) -> str:
-        return f"tcp://127.0.0.1:{self.server_port + 1}"
+        return f"tcp://127.0.0.1:{self.server_port + 10000}"
 
 
 def parse_args(

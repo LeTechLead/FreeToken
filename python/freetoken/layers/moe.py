@@ -65,11 +65,11 @@ class MoELayer(BaseOP):
         """
         if self.weight_format == "fp8_block":
             # Stacked block-fp8 experts + bf16 per-128x128-block inverse scales.
-            # Full (unpartitioned) intermediate size: this layout is TP=1-only.
+            # Intermediate dim is TP-partitioned (same as the bf16 resident path).
             from freetoken.kernel.triton.fp8_block_linear import FP8
 
             blk = 128
-            n, i, h = self.num_experts, self.intermediate_size, self.hidden_size
+            n, i, h = self.num_experts, intermediate_size_per_partition, self.hidden_size
             self.gate_up_proj = torch.empty(n, 2 * i, h, dtype=FP8)
             self.gate_up_scale_inv = torch.empty(
                 n, 2 * i // blk, h // blk, dtype=torch.bfloat16

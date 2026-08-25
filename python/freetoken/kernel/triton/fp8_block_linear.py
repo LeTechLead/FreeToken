@@ -272,39 +272,68 @@ def dequant_block_fp8(weight: torch.Tensor, scale: torch.Tensor, block: int = _B
 
 
 # ======================================================================================
-# BaseOP linear layers (TP=1, replicated).
+# BaseOP linear layers (column-merged / row-parallel TP).
 # ======================================================================================
 class Fp8BlockLinear(BaseOP):
-    """Replicated block-fp8 linear: fp8-e4m3 ``weight`` ``[out, in]`` + bf16
+    """Block-fp8 linear: fp8-e4m3 ``weight`` ``[out, in]`` + bf16
     ``weight_scale_inv`` ``[out//128, in//128]``. Activations are quantized dynamically;
-    the GEMM dequantizes per block, so activations keep bf16 precision."""
+    the GEMM dequantizes per block, so activations keep bf16 precision.
 
-    def __init__(self, in_features: int, out_features: int, has_bias: bool = False):
-        assert in_features % _BLOCK == 0 and out_features % _BLOCK == 0, (in_features, out_features)
-        self.in_features = in_features
-        self.out_features = out_features
-        self.weight = torch.empty(out_features, in_features, dtype=FP8)
+    ``row_parallel=True`` shards the input dim across TP ranks and all-reduces the output
+    (drop-in for ``LinearRowParallel`` / ``LinearOProj``)."""
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        has_bias: bool = False,
+        *,
+        row_parallel: bool = False,
+    ):
+        from freetoken.distributed import DistributedCommunicator, get_tp_info
+        from freetoken.utils import div_even
+
+        tp = get_tp_info()
+        self._tp_size = tp.size
+        self._row_parallel = row_parallel
+        local_in = div_even(in_features, tp.size) if row_parallel else in_features
+        local_out = out_features
+        assert local_in % _BLOCK == 0 and local_out % _BLOCK == 0, (local_in, local_out)
+        self.in_features = local_in
+        self.out_features = local_out
+        self.weight = torch.empty(local_out, local_in, dtype=FP8)
         self.weight_scale_inv = torch.empty(
-            out_features // _BLOCK, in_features // _BLOCK, dtype=torch.bfloat16
+            local_out // _BLOCK, local_in // _BLOCK, dtype=torch.bfloat16
         )
-        self.bias = torch.empty(out_features) if has_bias else None
+        self.bias = torch.empty(local_out) if has_bias else None
+        self._comm = DistributedCommunicator() if row_parallel and tp.size > 1 else None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return block_fp8_linear(x, self.weight, self.weight_scale_inv, self.bias)
+        y = block_fp8_linear(x, self.weight, self.weight_scale_inv, self.bias)
+        if self._comm is not None:
+            y = self._comm.all_reduce(y)
+        return y
 
 
 class Fp8BlockColMerged(Fp8BlockLinear):
-    """Block-fp8 column-merged linear (drop-in for ``LinearColParallelMerged`` at TP=1).
+    """Block-fp8 column-merged linear (drop-in for ``LinearColParallelMerged``).
 
     Holds one fp8 weight that is the concatenation of several projections along the output
-    dim; the caller splits the bf16 output by ``output_sizes`` exactly as before. Each part's
-    out dim must be a multiple of 128 so the concatenated ``weight_scale_inv`` blocks align."""
+    dim; each part is sharded across TP ranks. The caller must split the bf16 output by the
+    *local* part sizes. Each TP-local part dim must be a multiple of 128 so the concatenated
+    ``weight_scale_inv`` blocks align."""
 
     def __init__(self, in_features: int, output_sizes: list[int], has_bias: bool = False):
-        for o in output_sizes:
-            assert o % _BLOCK == 0, (output_sizes, "each merged output size must be /128 for fp8")
+        from freetoken.distributed import get_tp_info
+        from freetoken.utils import div_even
+
+        tp = get_tp_info()
+        local = [div_even(o, tp.size) for o in output_sizes]
+        for o in local:
+            assert o % _BLOCK == 0, (local, "each TP-local merged output size must be /128 for fp8")
         self.output_sizes = list(output_sizes)
-        super().__init__(in_features, sum(output_sizes), has_bias)
+        self.local_output_sizes = local
+        super().__init__(in_features, sum(local), has_bias)
 
 
 __all__ = [

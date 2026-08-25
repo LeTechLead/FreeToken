@@ -9,6 +9,8 @@ from freetoken.models.quant_linear import (
     make_col_merged_quant,
     make_replicated,
     make_replicated_quant,
+    make_row,
+    make_row_quant,
 )
 
 __all__ = [
@@ -16,4 +18,6 @@ __all__ = [
     "make_replicated_quant",
     "make_replicated",
     "make_col_merged",
+    "make_row_quant",
+    "make_row",
 ]

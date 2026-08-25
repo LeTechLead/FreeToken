@@ -26,7 +26,7 @@ class _SharedExpert(BaseOP):
             self.gate_up_proj = Fp8BlockColMerged(
                 hidden_size, [intermediate_size, intermediate_size], has_bias=False
             )
-            self.down_proj = Fp8BlockLinear(intermediate_size, hidden_size, has_bias=False)
+            self.down_proj = Fp8BlockLinear(intermediate_size, hidden_size, has_bias=False, row_parallel=True)
         elif getattr(config, "dense_quant", "none") == "nvfp4":
             # NVFP4 checkpoint: keep the shared expert's NVFP4 weights native (W4A16).
             from freetoken.kernel.triton.nvfp4_linear import Nvfp4DenseColMerged, Nvfp4DenseLinear

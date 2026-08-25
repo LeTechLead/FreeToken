@@ -17,12 +17,13 @@ from freetoken.models.loader import (
     drop_page_cache,
     iter_weight_files,
     nvfp4_parts_ct,
+    shard_tensor,
 )
 from freetoken.models.nvfp4_banks import (
     Nvfp4ExpertSourceSpec,
     load_nvfp4_expert_source_banks,
 )
-from freetoken.utils import cached_load_hf_config, download_hf_weight
+from freetoken.utils import cached_load_hf_config, div_even, download_hf_weight
 from tqdm import tqdm
 
 from .config import _compressed_tensors_nvfp4, parse_config
@@ -210,8 +211,6 @@ def iter_weights(
         )
         return
     tp_info = get_tp_info()
-    if tp_info.size > 1:
-        raise NotImplementedError("qwen3_5_moe weight loading currently supports TP=1 only")
 
     # Pure-NVFP4 checkpoint (bf16 attn): the dense MLP projections (shared_expert) are still
     # stored as packed FP4 -- keep them native (W4A16) when dense_quant=="nvfp4" rather than
@@ -760,21 +759,33 @@ def _iter_weights_fp8(
     q/k/v -> qkv_proj, GDN in_proj_qkv|z -> in_proj_qkvz (fp8) and in_proj_b|a -> in_proj_ba
     (bf16), shared_expert gate|up -> gate_up_proj; Gemma (1+w) norms get +1.
 
+    At TP>1 each fusion *part* is sharded first (column-parallel on dim 0, row-parallel
+    o_proj/down_proj/out_proj on dim 1) then concatenated, matching LinearColParallelMerged
+    / Fp8BlockColMerged local layouts.
+
     Routed experts: skipped under offload (loaded by setup_offload_expert_banks). Under the
     resident (non-offload) path ``include_moe_experts`` is True -> per-layer stacked fp8
     experts for the Fp8ResidentMoE buffers are yielded too."""
-    if get_tp_info().size > 1:
-        raise NotImplementedError("qwen3_5_moe fp8 weight loading supports TP=1 only")
+    tp_info = get_tp_info()
+    config = parse_config(cached_load_hf_config(model_path))
     if include_non_moe:
         fuse_buf: dict = {}
         for file in tqdm(iter_weight_files(model_path), desc="Loading fp8 weights",
-                         disable=not get_tp_info().is_primary()):
+                         disable=not tp_info.is_primary()):
             with safetensors.safe_open(file, framework="pt", device=str(device)) as f:
                 for raw_name in f.keys():
                     name = _rename(raw_name)
                     if name is None or ".mlp.experts." in name:
                         continue  # routed experts handled below / by the offload cache
                     tensor = f.get_tensor(raw_name)
+                    if tp_info.size > 1:
+                        tensor = shard_tensor(
+                            name,
+                            tensor,
+                            rank=tp_info.rank,
+                            world_size=tp_info.size,
+                            num_kv_heads=config.num_kv_heads,
+                        )
                     base, suf = _split_kind(name)
                     fused = _fp8_fuse(base, suf, tensor, fuse_buf)
                     if fused is not None:
@@ -857,8 +868,6 @@ def setup_offload_expert_banks(
         return _PROVIDERS[eq](model_path, model_config, device, dtype, dummy,
                               parallel=parallel, workers=workers, chunk=chunk,
                               decode_target=decode_target, layer_sink=layer_sink)
-    if get_tp_info().size > 1:
-        raise NotImplementedError("qwen3_5_moe fp8 expert banks support TP=1 only")
     from freetoken.moe.expert_banks import ExpertBanks
 
     mode = os.environ.get("FREETOKEN_FP8_EXPERTS", "fp8").strip().lower()
@@ -910,7 +919,9 @@ def _build_fp8_expert_banks(
     from freetoken.models.weight import experts_scattered, iter_expert_tensors_parallel
 
     B = 128
-    L, E, H, I, dense = _moe_dims(config)
+    L, E, H, I_full, dense = _moe_dims(config)
+    tp = get_tp_info()
+    I = div_even(I_full, tp.size)
     specs = {
         "gate_up": ((E, 2 * I, H), FP8),
         "gate_up_scale": ((E, 2 * I // B, H // B), torch.bfloat16),
@@ -946,12 +957,16 @@ def _build_fp8_expert_banks(
             return None
         li, e = int(m["layer"]) - dense, int(m["expert"])
         proj, kind = m["proj"], m["kind"]
+        sl = slice(tp.rank * I, (tp.rank + 1) * I)
+        sl_s = slice(tp.rank * (I // B), (tp.rank + 1) * (I // B))
         if kind == "weight":
+            src = t[sl] if proj != "down" else t[:, sl]
             (gate_up[li][e, :I] if proj == "gate" else
-             gate_up[li][e, I:] if proj == "up" else down[li][e]).copy_(t)
+             gate_up[li][e, I:] if proj == "up" else down[li][e]).copy_(src)
         else:  # weight_scale_inv
+            src = t[sl_s] if proj != "down" else t[:, sl_s]
             (gate_up_scale[li][e, : I // B] if proj == "gate" else
-             gate_up_scale[li][e, I // B:] if proj == "up" else down_scale[li][e]).copy_(t)
+             gate_up_scale[li][e, I // B:] if proj == "up" else down_scale[li][e]).copy_(src)
         return li
 
     if parallel is None:
