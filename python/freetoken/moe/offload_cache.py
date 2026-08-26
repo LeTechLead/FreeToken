@@ -29,6 +29,16 @@ from freetoken.utils import init_logger
 
 logger = init_logger(__name__)
 
+
+def _on_cache_device(fn):
+    """Run cache kernel launches on ``self.device`` (needed when --moe-gpu != attn GPU)."""
+
+    def wrapped(self, *args, **kwargs):
+        with torch.cuda.device(self.device):
+            return fn(self, *args, **kwargs)
+
+    return wrapped
+
 # quant_format -> bank names, in registration order: the single place a format's bank
 # layout is declared. The cache machinery (copy_missing, the prefill double buffers,
 # bank_views) iterates banks in this order, the layers' kernel dispatch unpacks views
@@ -599,6 +609,7 @@ class OffloadMoeCache:
         # ensure_experts evicts them first.
         self.usage[slot_start:slot_end].zero_()
 
+    @_on_cache_device
     def begin_prefill(self) -> None:
         if not self.prefill_overlap:
             return
@@ -622,6 +633,7 @@ class OffloadMoeCache:
                 self._prefill_slot_snapshot.copy_(self.slot_for_id, non_blocking=True)
             self.prefill_copy_stream.synchronize()
 
+    @_on_cache_device
     def prefetch_prefill_layer(self, layer_id: int) -> None:
         if not self.prefill_overlap or layer_id >= self.num_layers:
             return
@@ -772,6 +784,7 @@ class OffloadMoeCache:
                 )
             self.prefill_ready_events[buffer_id].record(self.prefill_copy_stream)
 
+    @_on_cache_device
     def wait_prefill_layer(self, layer_id: int) -> tuple[torch.Tensor, ...]:
         """Full-layer ``[num_experts, ...]`` bank views for ``layer_id``, one per
         registered bank in registration order: bf16 ``(gate_up, down)``; nvfp4
@@ -786,6 +799,7 @@ class OffloadMoeCache:
             torch.cuda.current_stream(self.device).wait_event(self.prefill_ready_events[buffer_id])
         return tuple(buffer[buffer_id] for buffer in self.prefill_bank_buffers)
 
+    @_on_cache_device
     def release_prefill_layer(self, layer_id: int) -> None:
         if not self.prefill_overlap:
             return
@@ -797,6 +811,7 @@ class OffloadMoeCache:
             self._prefill_buffer_has_release_event[buffer_id] = True
         self._prefill_buffer_released[buffer_id] = True
 
+    @_on_cache_device
     def ensure_experts(self, layer_id: int, expert_ids: torch.Tensor) -> None:
         from freetoken.moe.offload_kernels import ensure_experts
 
@@ -830,6 +845,7 @@ class OffloadMoeCache:
             self, layer_id, expert_ids, self.hybrid_max_fetch, self.hybrid_fetch_fraction
         )
 
+    @_on_cache_device
     def materialize_layer(self, layer_id: int) -> None:
         from freetoken.moe.offload_kernels import materialize_layer
 
@@ -837,6 +853,7 @@ class OffloadMoeCache:
         self._pending_whole_layer = True
         materialize_layer(self, layer_id)
 
+    @_on_cache_device
     def reset(self) -> None:
         from freetoken.moe.offload_kernels import reset_cache
 
@@ -965,6 +982,7 @@ class OffloadMoeCache:
             "norm_entropy": norm_ent,
         }
 
+    @_on_cache_device
     def copy_missing(self) -> None:
         assert self.banks, "set_bank_sources must register the banks first"
         layer_id = self._pending_src_layer

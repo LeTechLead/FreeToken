@@ -318,18 +318,19 @@ class OffloadMoELayer(MoELayer):
         hidden_states, topk_weights, topk_ids = self._to_cache_device(
             cache, hidden_states, topk_weights, topk_ids
         )
-        cache.ensure_experts(self.layer_id, topk_ids)
-        cache.copy_missing()
-        out = self._expert_gemm(
-            cache,
-            hidden_states,
-            topk_weights,
-            topk_ids,
-            views=cache.bank_views(),
-            n=None,
-            alphas=cache.alphas_for_slots(self.layer_id),
-            is_prefill=False,
-        )
+        with torch.cuda.device(cache.device):
+            cache.ensure_experts(self.layer_id, topk_ids)
+            cache.copy_missing()
+            out = self._expert_gemm(
+                cache,
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                views=cache.bank_views(),
+                n=None,
+                alphas=cache.alphas_for_slots(self.layer_id),
+                is_prefill=False,
+            )
         return self._from_cache_device(cache, out, dest)
 
     def _to_cache_device(
@@ -413,32 +414,33 @@ class OffloadMoELayer(MoELayer):
         hidden_states, topk_weights, topk_ids = self._to_cache_device(
             cache, hidden_states, topk_weights, topk_ids
         )
-        if cache.prefill_overlap:
-            views = self._wait_prefill_overlap(cache)
+        with torch.cuda.device(cache.device):
+            if cache.prefill_overlap:
+                views = self._wait_prefill_overlap(cache)
+                out = self._expert_gemm(
+                    cache,
+                    hidden_states,
+                    topk_weights,
+                    topk_ids,
+                    views=views,
+                    n=self.num_experts,
+                    alphas=cache.alphas_for_layer(self.layer_id),
+                    is_prefill=True,
+                )
+                cache.release_prefill_layer(self.layer_id)
+                return self._from_cache_device(cache, out, dest)
+            cache.materialize_layer(self.layer_id)
+            cache.copy_missing()
             out = self._expert_gemm(
                 cache,
                 hidden_states,
                 topk_weights,
                 topk_ids,
-                views=views,
+                views=cache.bank_views(self.num_experts),
                 n=self.num_experts,
                 alphas=cache.alphas_for_layer(self.layer_id),
                 is_prefill=True,
             )
-            cache.release_prefill_layer(self.layer_id)
-            return self._from_cache_device(cache, out, dest)
-        cache.materialize_layer(self.layer_id)
-        cache.copy_missing()
-        out = self._expert_gemm(
-            cache,
-            hidden_states,
-            topk_weights,
-            topk_ids,
-            views=cache.bank_views(self.num_experts),
-            n=self.num_experts,
-            alphas=cache.alphas_for_layer(self.layer_id),
-            is_prefill=True,
-        )
         return self._from_cache_device(cache, out, dest)
 
     def _wait_prefill_overlap(self, cache: OffloadMoeCache) -> tuple[torch.Tensor, ...]:
