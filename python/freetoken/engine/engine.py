@@ -468,25 +468,77 @@ class Engine:
             device=self.device,
         )
 
+    def _moe_device(self, config: EngineConfig) -> torch.device:
+        if config.moe_gpu is None:
+            return self.device
+        idx = int(config.moe_gpu)
+        if idx == self.device.index:
+            return self.device
+        if idx < 0 or idx >= torch.cuda.device_count():
+            raise ValueError(f"--moe-gpu {idx} is not a visible CUDA device")
+        return torch.device(f"cuda:{idx}")
+
+    def _enable_peer_access(self, peer: torch.device) -> None:
+        a, b = int(self.device.index), int(peer.index)
+        if a == b:
+            return
+        if not torch.cuda.can_device_access_peer(a, b):
+            logger.info_rank0(f"P2P not available between cuda:{a} and cuda:{b}; using staged copies")
+            return
+        for src, dst in ((a, b), (b, a)):
+            try:
+                with torch.cuda.device(src):
+                    torch.cuda.cudart().cudaDeviceEnablePeerAccess(dst, 0)
+            except RuntimeError:
+                pass
+
     def _resolve_auto_moe_cache_size(self, config: EngineConfig, banks) -> tuple[int, int, bool]:
         """Resolve --moe-cache-auto into (moe_cache_size, num_pages, prefill_overlap).
 
         Pure glue over the Phase-1 budget policy; isolated here so it is unit-testable
         without a GPU. Reused by the Phase-2 runtime rebuild.
         """
-        from freetoken.engine.cache_budget import expert_bytes_per_slot, resolve_moe_cache_auto
+        from freetoken.engine.cache_budget import (
+            expert_bytes_per_slot,
+            resolve_moe_cache_auto,
+            resolve_split_gpu_cache,
+        )
 
         cache_per_page, fixed_cache_size, page_tokens, min_reserve = self._pool_cls.kv_cost(config)
         fixed_cache_size += state_pool_bytes(config)  # sibling GDN state pool, engine-summed
         num_experts = config.model_config.num_experts
         total_experts = config.model_config.num_moe_layers * num_experts
+        per_expert = expert_bytes_per_slot(banks.sources)
+        moe_dev = self._moe_device(config)
+        if moe_dev != self.device:
+            torch.cuda.synchronize(moe_dev)
+            moe_free = get_free_memory(moe_dev)
+            logger.info_rank0(
+                f"--moe-gpu {moe_dev.index}: sizing expert cache from {mem_GB(moe_free)} "
+                f"free on that GPU; KV stays on {self.device}"
+            )
+            return resolve_split_gpu_cache(
+                attn_free=self._baseline_free,
+                moe_free=moe_free,
+                weights_bytes=self._weights_bytes,
+                memory_ratio=config.memory_ratio,
+                cache_per_page=cache_per_page,
+                fixed_cache_size=fixed_cache_size,
+                per_expert_bytes=per_expert,
+                num_experts=num_experts,
+                total_experts=total_experts,
+                prefill_overlap=config.moe_prefill_overlap,
+                kv_reserve_tokens=max(config.kv_reserve_tokens, min_reserve),
+                page_size=page_tokens,
+                quant_format=banks.quant_format,
+            )
         return resolve_moe_cache_auto(
             baseline_free=self._baseline_free,
             weights_bytes=self._weights_bytes,
             memory_ratio=config.memory_ratio,
             cache_per_page=cache_per_page,
             fixed_cache_size=fixed_cache_size,
-            per_expert_bytes=expert_bytes_per_slot(banks.sources),
+            per_expert_bytes=per_expert,
             num_experts=num_experts,
             total_experts=total_experts,
             prefill_overlap=config.moe_prefill_overlap,
@@ -496,6 +548,9 @@ class Engine:
         )
 
     def _init_offload_moe_cache(self, config: EngineConfig) -> OffloadMoeCache:
+        moe_dev = self._moe_device(config)
+        if moe_dev != self.device:
+            self._enable_peer_access(moe_dev)
         # A model may fully own cache construction via make_offload_moe_cache.
         # Otherwise load_expert_banks gives the model module a setup hook first, then
         # falls back to per-quant providers, and the engine wires the banks into cache.
@@ -606,7 +661,7 @@ class Engine:
                 num_layers=config.model_config.num_moe_layers,
                 num_experts=config.model_config.num_experts,
                 cache_size=config.moe_cache_size,
-                device=self.device,
+                device=self._moe_device(config),
                 cache_policy=config.moe_cache_policy,
                 prefill_overlap=config.moe_prefill_overlap,
                 prefill_hit_d2d=config.moe_prefill_hit_d2d,

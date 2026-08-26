@@ -308,10 +308,19 @@ class OffloadMoELayer(MoELayer):
             assert executor is not None, "CPU MoE executor was not initialized"
             return executor.decode(self.layer_id, hidden_states, topk_weights, topk_ids)
         if cache.decode_target == "hybrid":
-            return self._decode_hybrid(cache, hidden_states, topk_weights, topk_ids)
+            dest = hidden_states.device
+            hidden_states, topk_weights, topk_ids = self._to_cache_device(
+                cache, hidden_states, topk_weights, topk_ids
+            )
+            out = self._decode_hybrid(cache, hidden_states, topk_weights, topk_ids)
+            return self._from_cache_device(cache, out, dest)
+        dest = hidden_states.device
+        hidden_states, topk_weights, topk_ids = self._to_cache_device(
+            cache, hidden_states, topk_weights, topk_ids
+        )
         cache.ensure_experts(self.layer_id, topk_ids)
         cache.copy_missing()
-        return self._expert_gemm(
+        out = self._expert_gemm(
             cache,
             hidden_states,
             topk_weights,
@@ -321,6 +330,23 @@ class OffloadMoELayer(MoELayer):
             alphas=cache.alphas_for_slots(self.layer_id),
             is_prefill=False,
         )
+        return self._from_cache_device(cache, out, dest)
+
+    def _to_cache_device(
+        self, cache, hidden_states, topk_weights, topk_ids
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if hidden_states.device == cache.device:
+            return hidden_states, topk_weights, topk_ids
+        return (
+            hidden_states.to(cache.device, non_blocking=True),
+            topk_weights.to(cache.device, non_blocking=True),
+            topk_ids.to(cache.device, non_blocking=True),
+        )
+
+    def _from_cache_device(self, cache, out: torch.Tensor, dest: torch.device) -> torch.Tensor:
+        if out.device == dest:
+            return out
+        return out.to(dest, non_blocking=True)
 
     def _decode_hybrid(
         self,
@@ -383,6 +409,10 @@ class OffloadMoELayer(MoELayer):
         pass through unmapped."""
         cache = self.offload_cache
         assert cache is not None
+        dest = hidden_states.device
+        hidden_states, topk_weights, topk_ids = self._to_cache_device(
+            cache, hidden_states, topk_weights, topk_ids
+        )
         if cache.prefill_overlap:
             views = self._wait_prefill_overlap(cache)
             out = self._expert_gemm(
@@ -396,10 +426,10 @@ class OffloadMoELayer(MoELayer):
                 is_prefill=True,
             )
             cache.release_prefill_layer(self.layer_id)
-            return out
+            return self._from_cache_device(cache, out, dest)
         cache.materialize_layer(self.layer_id)
         cache.copy_missing()
-        return self._expert_gemm(
+        out = self._expert_gemm(
             cache,
             hidden_states,
             topk_weights,
@@ -409,6 +439,7 @@ class OffloadMoELayer(MoELayer):
             alphas=cache.alphas_for_layer(self.layer_id),
             is_prefill=True,
         )
+        return self._from_cache_device(cache, out, dest)
 
     def _wait_prefill_overlap(self, cache: OffloadMoeCache) -> tuple[torch.Tensor, ...]:
         """Double-buffer choreography for this layer's overlap prefill: kick off the

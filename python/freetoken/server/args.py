@@ -463,6 +463,17 @@ def parse_args(
     )
 
     parser.add_argument(
+        "--moe-gpu",
+        type=int,
+        default=None,
+        help=(
+            "CUDA ordinal for the routed-expert slot cache and GEMM. Default: same GPU as "
+            "attention. Pass a second GPU (e.g. --moe-gpu 1) to keep tp=1 attention on GPU0 "
+            "and put the MoE LRU on the other card. CUDA graphs are disabled in that mode."
+        ),
+    )
+
+    parser.add_argument(
         "--moe-backend",
         default=ServerArgs.moe_backend,
         choices=["auto"] + SUPPORTED_MOE_BACKENDS.supported_names(),
@@ -638,6 +649,12 @@ def parse_args(
             f"--gpu has {len(kwargs['gpu'])} entries but --tensor-parallel-size is "
             f"{kwargs['tensor_parallel_size']}; give one entry per TP rank"
         )
+
+    if kwargs.get("moe_gpu") is not None:
+        if kwargs["tensor_parallel_size"] > 1:
+            parser.error("--moe-gpu cannot be combined with --tp-size > 1")
+        if kwargs.get("cuda_graph_max_bs") is None:
+            kwargs["cuda_graph_max_bs"] = 0
 
     # resolve some arguments
     run_shell |= kwargs.pop("shell_mode")

@@ -54,6 +54,10 @@ class EngineConfig:
     # misses so the PCIe fetch and the CPU compute finish together (perfect overlap);
     # falls back to a fixed cap of 1 without a usable `ft bench bw` profile.
     moe_hybrid_max_fetch: int = -1
+    # Optional CUDA ordinal that owns the routed-expert slot cache + GEMM. None = same
+    # device as attention (default). Set to a second GPU to keep tp=1 attention on GPU0
+    # and park the MoE LRU on GPU1 (no residual allreduce).
+    moe_gpu: int | None = None
     cuda_graph_bs: List[int] | None = None
     cuda_graph_max_bs: int | None = None
     page_size: int = 1

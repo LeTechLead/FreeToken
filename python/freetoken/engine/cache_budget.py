@@ -129,3 +129,37 @@ def resolve_moe_cache_auto(
         kv_reserve_pages=kv_reserve_pages,
         max_slots=max_slots,
     )
+
+
+def resolve_split_gpu_cache(
+    *,
+    attn_free: int,
+    moe_free: int,
+    weights_bytes: int,
+    memory_ratio: float,
+    cache_per_page: int,
+    fixed_cache_size: int,
+    per_expert_bytes: int,
+    num_experts: int,
+    total_experts: int,
+    prefill_overlap: bool,
+    kv_reserve_tokens: int,
+    page_size: int,
+    quant_format: str,
+) -> tuple[int, int, bool]:
+    """Size MoE slots from ``moe_free`` and KV pages from ``attn_free`` independently.
+
+    Used when the expert cache lives on a different GPU than attention/KV so the two
+    pools no longer compete for one 24 GiB card.
+    """
+    max_slots = 992 if quant_format == "nvfp4_marlin" else total_experts
+    kv_reserve_pages = div_ceil(kv_reserve_tokens, page_size)
+    moe_budget = int(memory_ratio * moe_free)
+    overlap = prefill_overlap and max_slots >= 2 * num_experts
+    lo = 2 * num_experts if overlap else num_experts
+    moe_cache_size = max(lo, min(moe_budget // per_expert_bytes, max_slots))
+    overlap = overlap and moe_cache_size >= 2 * num_experts
+    kv_budget = int(memory_ratio * attn_free) - weights_bytes - fixed_cache_size
+    num_pages = max(kv_budget // cache_per_page, kv_reserve_pages)
+    assert num_pages > 1, "not enough memory for KV cache on the attention GPU"
+    return moe_cache_size, num_pages, overlap
