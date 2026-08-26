@@ -12,9 +12,10 @@ from freetoken.utils import div_ceil, download_hf_weight
 
 SPLIT_DIM_0 = (
     ".q_proj", ".k_proj", ".v_proj", ".gate_proj", ".up_proj",
-    ".in_proj_qkv", ".in_proj_z", ".in_proj_b", ".in_proj_a", ".conv1d",
+    ".in_proj_z", ".in_proj_b", ".in_proj_a",
 )
 SPLIT_DIM_1 = (".o_proj", ".down_proj", ".out_proj")
+_GDN_QKV_MARKERS = (".in_proj_qkv", ".conv1d")
 
 
 @dataclass(frozen=True)
@@ -24,6 +25,32 @@ class MergeRule:
     slots: tuple[str, ...]
 
 
+def shard_gdn_qkv_conv(
+    value: torch.Tensor,
+    *,
+    rank: int,
+    world_size: int,
+    key_dim: int,
+    value_dim: int,
+    scale: bool = False,
+) -> torch.Tensor:
+    """Shard a GDN ``in_proj_qkv`` / ``conv1d`` tensor.
+
+    Dim 0 is ``[q | k | v]`` with sizes ``[key_dim, key_dim, value_dim]`` (or those
+    sizes / 128 for ``weight_scale_inv``). A raw ``chunk(world_size, dim=0)`` would
+    cut through that boundary and mix q/k onto one rank and v onto the other.
+    """
+    if world_size == 1:
+        return value
+    parts = [key_dim, key_dim, value_dim]
+    if scale:
+        assert all(p % 128 == 0 for p in parts), parts
+        parts = [p // 128 for p in parts]
+    assert value.shape[0] == sum(parts), (tuple(value.shape), parts, scale)
+    sharded = [chunk.chunk(world_size, dim=0)[rank] for chunk in torch.split(value, parts, dim=0)]
+    return torch.cat(sharded, dim=0).clone()
+
+
 def shard_tensor(
     key: str,
     value: torch.Tensor,
@@ -31,7 +58,20 @@ def shard_tensor(
     rank: int,
     world_size: int,
     num_kv_heads: int,
+    gdn_key_dim: int | None = None,
+    gdn_value_dim: int | None = None,
 ) -> torch.Tensor:
+    if world_size > 1 and any(m in key for m in _GDN_QKV_MARKERS):
+        if gdn_key_dim is None or gdn_value_dim is None:
+            raise ValueError(f"GDN q|k|v shard of {key} needs gdn_key_dim/gdn_value_dim")
+        return shard_gdn_qkv_conv(
+            value,
+            rank=rank,
+            world_size=world_size,
+            key_dim=gdn_key_dim,
+            value_dim=gdn_value_dim,
+            scale=key.endswith("weight_scale_inv"),
+        )
     if any(key.count(sub) for sub in SPLIT_DIM_0):
         is_kv_proj = any(key.count(sub) for sub in (".k_proj", ".v_proj"))
         if is_kv_proj and num_kv_heads is not None and num_kv_heads < world_size:
@@ -441,5 +481,6 @@ __all__ = [
     "iter_merged_tensors",
     "iter_stacked_experts",
     "shard_tensor",
+    "shard_gdn_qkv_conv",
     "stream_moe_expert_sources",
 ]

@@ -768,6 +768,11 @@ def _iter_weights_fp8(
     experts for the Fp8ResidentMoE buffers are yielded too."""
     tp_info = get_tp_info()
     config = parse_config(cached_load_hf_config(model_path))
+    gdn = config.linear_attention_group()
+    gdn_key_dim = gdn_value_dim = None
+    if gdn is not None:
+        gdn_key_dim = gdn.num_key_heads * gdn.key_head_dim
+        gdn_value_dim = gdn.num_value_heads * gdn.value_head_dim
     if include_non_moe:
         fuse_buf: dict = {}
         for file in tqdm(iter_weight_files(model_path), desc="Loading fp8 weights",
@@ -785,6 +790,8 @@ def _iter_weights_fp8(
                             rank=tp_info.rank,
                             world_size=tp_info.size,
                             num_kv_heads=config.num_kv_heads,
+                            gdn_key_dim=gdn_key_dim,
+                            gdn_value_dim=gdn_value_dim,
                         )
                     base, suf = _split_kind(name)
                     fused = _fp8_fuse(base, suf, tensor, fuse_buf)
